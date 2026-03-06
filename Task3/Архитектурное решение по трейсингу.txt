@@ -1,0 +1,406 @@
+АРХИТЕКТУРНОЕ РЕШЕНИЕ ПО ТРЕЙСИНГУ
+===================================
+
+АНАЛИЗ СИСТЕМЫ В КОНТЕКСТЕ ТРЕЙСИНГА
+====================================
+
+ТЕКУЩАЯ АРХИТЕКТУРА И ПРОБЛЕМЫ:
+Система "Александрит" состоит из множественных сервисов и компонентов, через которые проходит заказ:
+
+- Internet Shop (Vue, TypeScript, Three.js) - веб-интерфейс клиентов
+- Shop API (SpringBoot) - обработка заказов от клиентов  
+- CRM (Vue, TypeScript) - интерфейс для продавцов
+- CRM API (SpringBoot) - бизнес-логика CRM
+- MES (React, TypeScript) - интерфейс для операторов
+- MES API (C#) - производственная система
+- Messages Queue (RabbitMQ) - асинхронная интеграция
+- Shop DB (PostgreSQL) - данные клиентов и заказов
+- MES DB (PostgreSQL) - производственные данные
+- 3D files storage (S3) - хранение файлов моделей
+
+ЖИЗНЕННЫЙ ЦИКЛ ЗАКАЗА И КРИТИЧЕСКИЕ ТОЧКИ:
+==========================================
+
+1. INITIATED → FILE_UPLOADED → SUBMITTED [Internet Shop → Shop API → Shop DB]
+   КРИТИЧЕСКИЕ ТОЧКИ:
+   - Загрузка 3D файлов в S3 (может зависнуть на больших файлах)
+   - Валидация данных заказа (может отклонить некорректные данные)
+   - Сохранение в Shop DB (может упасть от нагрузки)
+
+2. SUBMITTED → PRICE_CALCULATED [Shop API → RabbitMQ → MES API → MES DB]
+   КРИТИЧЕСКИЕ ТОЧКИ:
+   - Отправка сообщения в RabbitMQ (может потеряться)
+   - Обработка 3D модели для расчета (2-30 минут, может зависнуть)
+   - Расчет стоимости в MES API (сложная бизнес-логика)
+   - Сохранение результата в MES DB
+
+3. PRICE_CALCULATED → MANUFACTURING_APPROVED [MES API → RabbitMQ → CRM API → Shop DB]
+   КРИТИЧЕСКИЕ ТОЧКИ:
+   - Уведомление CRM о готовности расчета
+   - Ручное подтверждение продавцом (человеческий фактор)
+   - Синхронизация статуса между системами
+
+4. MANUFACTURING_APPROVED → MANUFACTURING_STARTED → MANUFACTURING_COMPLETED → PACKAGING → SHIPPED [CRM API → RabbitMQ → MES API → MES DB]
+   КРИТИЧЕСКИЕ ТОЧКИ:
+   - Назначение оператора на заказ (APPROVED → STARTED)
+   - Завершение производства оператором (STARTED → COMPLETED) 
+   - Начало упаковки (COMPLETED → PACKAGING)
+   - Отправка заказа (PACKAGING → SHIPPED)
+   - Обновление статусов через RabbitMQ на каждом этапе
+
+5. SHIPPED → CLOSED [MES API → RabbitMQ → CRM API → Shop DB]
+   КРИТИЧЕСКИЕ ТОЧКИ:
+   - Интеграция с системами доставки
+   - Финальное закрытие заказа в CRM
+
+МЕСТА ПОТЕНЦИАЛЬНЫХ СБОЕВ:
+=========================
+
+HIGH RISK (частые проблемы):
+- RabbitMQ message loss - сообщения могут теряться при перезагрузке
+- 3D file processing timeouts - большие файлы зависают
+- Database connection exhaustion - при пиковой нагрузке
+- Manual approval delays - заказы зависают на продавцах
+
+MEDIUM RISK:
+- Network partitions между сервисами
+- Service crashes во время обработки заказа
+- Inconsistent state между Shop DB и MES DB
+
+LOW RISK:
+- S3 storage unavailability
+- Frontend client-side errors
+
+ДАННЫЕ ДЛЯ ТРЕЙСИНГА:
+====================
+
+ОБЯЗАТЕЛЬНЫЕ ДАННЫЕ:
+- Order ID - уникальный идентификатор заказа
+- Trace ID - сквозной идентификатор для всего journey
+- Span ID - идентификатор текущей операции  
+- Parent Span ID - связь с родительской операцией
+- Service Name - имя сервиса (shop_api, crm_api, mes_api)
+- Operation Name - конкретная операция (create_order, calculate_price)
+- Start Time / End Time - временные метки
+- Status - SUCCESS, ERROR, TIMEOUT
+- Order Status - текущий статус заказа
+- User ID - идентификатор клиента/оператора
+
+ДОПОЛНИТЕЛЬНЫЕ ДАННЫЕ:
+- HTTP endpoints и коды ответов
+- Database query execution times
+- RabbitMQ queue names и routing keys
+- 3D file processing metadata (размер, сложность)
+- Error messages и stack traces
+- Custom tags: customer_type (B2C/B2B), order_value, complexity
+- Resource utilization (CPU, memory во время операции)
+
+БИЗНЕС-КОНТЕКСТ:
+- Customer information (тип клиента, регион)
+- Order details (стоимость, тип украшения)
+- Operator assignments (кто работал с заказом)
+- SLA timeframes для каждого этапа
+
+МОТИВАЦИЯ
+=========
+
+ПРОБЛЕМЫ, КОТОРЫЕ РЕШАЕТ ТРЕЙСИНГ:
+
+1. ОТСУТСТВИЕ VISIBILITY В СТАТУС ЗАКАЗОВ
+   Проблема: Команда поддержки не может ответить клиенту, на каком этапе находится заказ
+   Решение: Полная видимость заказа от создания до закрытия
+
+2. ДОЛГАЯ ДИАГНОСТИКА ПРОБЛЕМ  
+   Проблема: Часы на выяснение, где "застрял" заказ при жалобе клиента
+   Решение: Мгновенная локализация проблемного сервиса и операции
+
+3. ПОТЕРЯННЫЕ ЗАКАЗЫ
+   Проблема: Заказы исчезают между системами, клиенты не получают изделия
+   Решение: Обнаружение пропущенных шагов и failed операций
+
+4. НЕВОЗМОЖНОСТЬ ОПТИМИЗАЦИИ ПРОЦЕССОВ
+   Проблема: Неизвестно, какие этапы занимают больше всего времени  
+   Решение: Данные для оптимизации операций c бутылочным горлышком
+
+ТЕХНИЧЕСКИЕ МЕТРИКИ, НА КОТОРЫЕ ПОВЛИЯЕТ ТРЕЙСИНГ:
+
+1. ВРЕМЯ ОБНАРУЖЕНИЯ ПРОБЛЕМ
+   Текущее состояние: 2-4 часа (пока клиент не пожалуется)
+   После внедрения: <5 минут (автоматические алерты)
+   
+   КАК ИЗМЕРЯТЬ: Время между возникновением проблемы и созданием алерта
+
+2. ВРЕМЯ УСТРАНЕНИЯ ПРОБЛЕМ  
+   Текущее состояние: 4-8 часов на диагностику + время исправления
+   После внедрения: 15-30 минут на диагностику + время исправления
+   
+   КАК ИЗМЕРЯТЬ: Время от алерта до решения проблемы
+
+3. СОБЛЮДЕНИЕ СОГЛАШЕНИЯ ОБ УРОВНЕ ОБСЛУЖИВАНИЯ SLA
+   Текущее состояние: ~60% заказов выполняются в обещанные 21 день
+   После внедрения: >90% за счет проактивного управления
+   
+   КАК ИЗМЕРЯТЬ: % заказов, выполненных в срок
+
+БИЗНЕС-МЕТРИКИ, НА КОТОРЫЕ ПОВЛИЯЕТ ТРЕЙСИНГ:
+
+4. ОЦЕНКА УДОВЛЕТВОРЕННОСТИ КЛИЕНТОВ
+   Текущее состояние: Много жалоб на непрозрачность процесса
+   После внедрения: Клиенты могут отслеживать статус в реальном времени
+   
+   КАК ИЗМЕРЯТЬ: опросы, количество жалоб в поддержку
+
+5. ЗАЩИТА ВЫРУЧКИ
+   Текущее состояние: Потеря крупных B2B контрактов из-за проблем с заказами  
+   После внедрения: Предотвращение потери заказов = сохранение выручки
+   
+   КАК ИЗМЕРЯТЬ: Количество потерянных заказов, доход от восстановленных заказов
+
+ДОПОЛНИТЕЛЬНЫЕ ВЫГОДЫ:
+
+6. ОПЕРАЦИОННАЯ ЭФФЕКТИВНОСТЬ
+   - Сокращение времени команды поддержки на диагностик
+   - Автоматизация процессов
+
+7. СОБЛЮДЕНИЕ ТРЕБОВАНИЙ
+   - Полный аудит всех операций с заказом
+   - Соответствие требованиям по отслеживанию платежей
+
+ПРЕДЛАГАЕМОЕ РЕШЕНИЕ
+===================
+
+ВЫБОР ТЕХНОЛОГИЙ:
+
+1. РАСПРЕДЕЛЕННЫЙ ТРЕЙСИНГ: JAEGER
+   - Open Source решение с активным community
+   - Совместимость с OpenTelemetry стандартом
+   - Поддержка Java, C# и JavaScript
+   - Масштабируемость
+   - Готовый UI для анализа трейсов
+
+2. ИНСТРУМЕНТАЦИЯ: OPENTELEMETRY SDK  
+   - Vendor-neutral стандарт
+   - Автоматическая инструментация для Spring Boot
+   - Поддержка context propagation через HTTP headers
+
+3. ХРАНИЛИЩЕ ТРЕЙСОВ: ELASTICSEARCH + S3
+   - Elasticsearch для горячих данных (последние 7 дней)
+   - S3 для long-term storage (архив до 1 года)
+   - Быстрый поиск по trace_id и order_id
+
+НОВЫЕ КОМПОНЕНТЫ НА C4 ДИАГРАММЕ (КРАСНЫМ ЦВЕТОМ):
+1. Jaeger Collector (Container)
+   - Тип: Tracing Infrastructure
+   - Технология: Go, Docker
+   - Описание: Централизованный сбор distributed traces
+
+2. Jaeger Query Service (Container) 
+   - Тип: Tracing Infrastructure
+   - Технология: Go, Docker
+   - Описание: API для поиска и получения трейсов
+
+3. Jaeger UI (Container)
+   - Тип: Web Application
+   - Технология: React, JavaScript
+   - Описание: Веб-интерфейс для анализа трейсов
+
+4. Order Tracking Service (Container)
+   - Тип: Business Service
+   - Технология: SpringBoot, Java
+   - Описание: API для отслеживания статуса заказов
+
+5. Tracing Database (Container)
+   - Тип: Database
+   - Технология: Elasticsearch
+   - Описание: Хранилище трейсинг данных
+
+НОВЫЕ СВЯЗИ (КРАСНЫМ ЦВЕТОМ):
+- Все API сервисы → Jaeger Collector (отправка spans)
+- Jaeger Collector → Tracing Database (сохранение данных)
+- Jaeger Query Service → Tracing Database (чтение данных)
+- Order Tracking Service → Jaeger Query Service (получение трейсов)
+- Jaeger UI → Jaeger Query Service (визуализация)
+- Support Team → Jaeger UI (анализ проблем)
+- Customers → Order Tracking Service (проверка статуса)
+
+ИНСТРУМЕНТАЦИЯ ПО СЕРВИСАМ:
+
+SHOP API (SpringBoot):
+- Трейсинг HTTP клиентов к внешним API
+- Database операции с execution time
+
+CRM API (SpringBoot):  
+- Аналогично Shop API
+
+MES API (C#):
+- OpenTelemetry.NET SDK
+
+RABBITMQ:
+- Message tracing plugin  
+- Propagation trace context через message headers
+- Spans для publish/consume операций
+- Dead letter queue monitoring
+
+FRONTEND APPLICATIONS:
+- JavaScript OpenTelemetry SDK
+
+CONTEXT PROPAGATION:
+- HTTP headers: traceparent, tracestate (W3C стандарт)
+- RabbitMQ message properties  
+- Database query comments для SQL трейсинга
+- Consistent trace_id через все сервисы
+
+КОМПРОМИССЫ
+===========
+
+СЛУЧАИ, КОГДА ТРЕЙСИНГ НЕ ПРИНЕСЕТ ПОЛЬЗЫ ИЛИ СЛИШКОМ ДОРОГ:
+
+1. ПРОПРИЕТАРНЫЕ СИСТЕМЫ БЕЗ API
+   ПРОБЛЕМА: Часть производственного оборудования может иметь закрытые интерфейсы
+   КОМПРОМИСС: Трейсинг невозможен для некоторых этапов производства
+   РЕШЕНИЕ: Ручное добавление checkpoint'ов операторами через MES UI
+   СТОИМОСТЬ: Дополнительное финансирование интеграции с legacy оборудованием
+
+2. ВНЕШНИЕ СИСТЕМЫ БЕЗ OPENTELEMETRY ПОДДЕРЖКИ  
+   ПРОБЛЕМА: Системы доставки, платежные провайдеры не поддерживают трейсинг
+   КОМПРОМИСС: "Черные дыры" в трейсах на границах системы
+   РЕШЕНИЕ: ID для связывания внешних событий
+   СТОИМОСТЬ: Ограниченная видимость, нет детализации внешних операций
+
+3. ВЫСОКОНАГРУЖЕННЫЕ ОПЕРАЦИИ С НИЗКОЙ СТОИМОСТЬЮ ОШИБКИ
+   ПРОБЛЕМА: Трейсинг каждого view страницы каталога добавляет overhead
+   РЕШЕНИЕ: Полный трейсинг только критических путей (заказы, платежи)
+   СТОИМОСТЬ: Потеря некоторых debug данных для несущественных операций
+
+4. GDPR И ПЕРСОНАЛЬНЫЕ ДАННЫЕ
+   ПРОБЛЕМА: Трейсы могут содержать чувствительную информацию клиентов
+   КОМПРОМИСС: Нельзя трейсить содержимое некоторых операций  
+   РЕШЕНИЕ: Data masking и обфускация в spans
+   СТОИМОСТЬ: Сложность отладки без доступа к реальным данным
+
+5. МАЛАЯ КОМАНДА РАЗРАБОТКИ
+   КОМПРОМИСС: Трейсинг может замедлить развитие новых фичей
+   РЕШЕНИЕ: Поэтапное внедрение, начиная с критических путей
+   АЛЬТЕРНАТИВА: Hiring инженера
+
+6. CLOUD COSTS 
+   ПРОБЛЕМА: Elasticsearch кластер + storage может стоить дорого
+   КОМПРОМИСС: Короткие retention periods (7 дней вместо 30)
+   РЕШЕНИЕ: архивация в S3, sampling для non-critical трейсов
+   АЛЬТЕРНАТИВА: Managed services
+
+7. PERFORMANCE OVERHEAD
+   ПРОБЛЕМА: Трейсинг добавляет 5-10% CPU overhead и memory usage
+   КОМПРОМИСС: Может потребовать дополнительные инстансы
+   РЕШЕНИЕ: Monitoring overhead'а, sampling rate оптимизация
+   КОГДА НЕПРИЕМЛЕМО: Критические системы реального времени
+
+
+АСПЕКТЫ БЕЗОПАСНОСТИ
+====================
+
+ВНУТРЕННИЙ ДОСТУП К СИСТЕМЕ ТРЕЙСИНГА:
+
+1. АУТЕНТИФИКАЦИЯ И АВТОРИЗАЦИЯ
+   МЕХАНИЗМ: Интеграция с корпоративным Active Directory/LDAP
+   РОЛИ И РАЗРЕШЕНИЯ:
+   - Support Engineer: Просмотр трейсов, поиск по order_id, базовая аналитика
+   - DevOps Engineer: Полный доступ к трейсам, конфигурация системы
+   - Team Lead: Все функции + управление пользователями
+   - Developer: Доступ к трейсам своих сервисов
+   РЕАЛИЗАЦИЯ: RBAC через Jaeger UI + JWT токены
+
+2. AUDIT LOGGING
+   ЧТО ЛОГИРУЕТСЯ: 
+   - Все запросы к трейсинг данным (кто, когда, какие данные)
+   - Изменения конфигурации системы трейсинга
+   - Экспорт трейсов (если такая функция предусмотрена)
+   ХРАНЕНИЕ: Отдельный audit log в защищенном хранилище (retention 2 года)
+   ИНТЕГРАЦИЯ: SIEM система для мониторинга подозрительной активности
+
+3. NETWORK SECURITY
+   ВНУТРЕННИЕ СЕТИ: 
+   - Jaeger компоненты в изолированной подсети (10.0.100.0/24)
+   - Firewall правила: только необходимые порты открыты
+   - VPN доступ для удаленной работы сотрудников
+   ШИФРОВАНИЕ: TLS 1.3 для всех внутренних соединений
+   SERVICE MESH: Istio mTLS для автоматического шифрования service-to-service
+
+4. DATA MASKING И OBFUSCATION
+   ПЕРСОНАЛЬНЫЕ ДАННЫЕ:
+   - Customer email: mas***@email.com
+   - Phone numbers: +7-***-***-12-34  
+   - Payment info: Card ending ****1234
+   - Addresses: только город и страна
+   РЕАЛИЗАЦИЯ: Automatic masking в OpenTelemetry
+
+5. GDPR COMPLIANCE
+   RIGHT TO BE FORGOTTEN:
+   - API для удаления всех трейсов конкретного клиента
+   - Автоматическое удаление через retention policies
+   DATA MINIMIZATION:
+   - Трейсинг только необходимых для диагностики данных
+   - Запрет на логирование чувствительных полей (пароли, токены)
+   CONSENT MANAGEMENT: Опция отключения трейсинга для privacy-conscious клиентов
+
+6. ENCRYPTION
+   AT REST: Elasticsearch cluster с encryption
+   IN TRANSIT: TLS для всех HTTP/gRPC соединений
+
+7. SECURITY MONITORING
+   АВТОМАТИЧЕСКИЕ АЛЕРТЫ:
+   - Необычно большое количество запросов от пользователя
+   - Попытки доступа к трейсам без авторизации  
+   - Bulk export данных (возможная утечка)
+   - Изменения в security конфигурации
+   
+8. REGULAR SECURITY ASSESSMENTS
+    - Ежегодное тестирование трейсинг инфраструктуры
+    - Автоматическое сканирование Jaeger компонентов
+
+АВТОМАТИЧЕСКИЙ МОНИТОРИНГ ПРОЦЕССА ПРОХОЖДЕНИЯ ЗАКАЗА И АЛЕРТИНГ
+===============================================================
+
+1. Order Lifecycle Monitor (Container)
+   - Тип: Business Intelligence Service  
+   - Технология: SpringBoot, Kafka Streams
+   - Real-time мониторинг жизненного цикла заказов
+   - Выявление аномалий во времени выполнения этапов  
+   - Предсказание потенциальных bottleneck'ов
+   - Автоматическая эскалация проблемных заказов
+
+2. SLA Compliance Engine (Container)
+   - Тип: Analytics Service
+   - Технология: Python, Apache Airflow
+   - Описание: Контроль SLA и предсказание задержек
+   - Baseline расчет нормального времени для каждого этапа
+   - Machine learning для prediction задержек
+   - Percentile-based alerting (P95, P99 latency)
+
+3. Anomaly Detection Service (Container)  
+   - Тип: ML Service
+   - Технология: Python, Kafka
+   - Описание: Выявление аномалий в процессах
+
+4. Automated Remediation Engine (Container)
+   - Тип: Automation Service
+   - Технология: Python, Ansible, K8s APIs  
+   - Описание: Автоматическое исправление проблем
+
+5. Business Impact Calculator (Container)
+   - Тип: Analytics Service
+   - Технология: Python, PostgreSQL
+   - Описание: Расчет бизнес-влияния проблем
+
+6. Alert Routing Service (Container)
+   - Тип: Notification Service
+   - Технология: Go, Redis
+   - Описание: Intelligent routing алертов
+
+НОВЫЕ СВЯЗИ (ЗЕЛЕНЫМ ЦВЕТОМ):
+- Order Lifecycle Monitor → Jaeger Query Service (получение трейсов)
+- SLA Compliance Engine → Order Lifecycle Monitor (SLA правила)
+- Anomaly Detection Service → Order Lifecycle Monitor (анализ паттернов)
+- Automated Remediation Engine → Все API сервисы (remediation actions)
+- Alert Routing Service → Slack/Teams/PagerDuty (отправка алертов)
+- Business Impact Calculator → CRM API (customer data)
